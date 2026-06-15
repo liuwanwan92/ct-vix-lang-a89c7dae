@@ -1,0 +1,423 @@
+#[no_main]
+import "lexer.vix"
+import "ast.vix"
+
+pub type Parser = struct {
+    stream: TokenStream,
+    pos: i32,
+    ok: i32,
+    error: string,
+    expr_store: ExprStore,
+    store: StmtStore
+}
+
+pub fn parser_new(src: string): Parser
+{
+    return Parser{ stream: tokenize(src), pos: 0, ok: 1, error: "", expr_store: expr_store_new(), store: stmt_store_new() }
+}
+
+pub fn parser_kind(parser: &Parser): i32
+{
+    return stream_kind_at(parser.stream, parser.pos)
+}
+
+pub fn parser_text(parser: &Parser): string
+{
+    return stream_text_at(parser.stream, parser.pos)
+}
+
+pub fn parser_int(parser: &Parser): i32
+{
+    return stream_int_at(parser.stream, parser.pos)
+}
+
+pub fn parser_at_end(parser: &Parser): i32
+{
+    if (parser_kind(parser) == tk_eof()) { return 1 }
+    return 0
+}
+
+pub fn parser_advance(parser: &Parser)
+{
+    if (parser.pos + 1 < stream_len(parser.stream))
+    {
+        parser.pos += 1
+    }
+}
+
+pub fn parser_fail(parser: &Parser, message: string)
+{
+    if (parser.ok == 1)
+    {
+        parser.ok = 0
+        parser.error = message
+    }
+}
+
+pub fn parser_accept_text(parser: &Parser, text: string): i32
+{
+    if (parser_text(parser) == text)
+    {
+        parser_advance(parser)
+        return 1
+    }
+    return 0
+}
+
+pub fn parser_expect_text(parser: &Parser, text: string): i32
+{
+    if (parser_accept_text(parser, text) == 1)
+    {
+        return 1
+    }
+    parser_fail(parser, "expected '" + text + "', got '" + parser_text(parser) + "'")
+    return 0
+}
+
+pub fn parser_expect_kind(parser: &Parser, kind: i32): i32
+{
+    if (parser_kind(parser) == kind)
+    {
+        parser_advance(parser)
+        return 1
+    }
+    parser_fail(parser, "unexpected token '" + parser_text(parser) + "'")
+    return 0
+}
+
+pub fn parse_expression(parser: &Parser): i32
+{
+    return parse_logical_or(parser)
+}
+
+pub fn parse_logical_or(parser: &Parser): i32
+{
+    let mut left = parse_logical_and(parser)
+    if (parser.ok == 0) { return -1 }
+    while (parser_text(parser) == "or")
+    {
+        parser_advance(parser)
+        let right = parse_logical_and(parser)
+        if (parser.ok == 0) { return -1 }
+        left = ast_expr_binop(parser.expr_store, "or", left, right)
+    }
+    return left
+}
+
+pub fn parse_logical_and(parser: &Parser): i32
+{
+    let mut left = parse_comparison(parser)
+    if (parser.ok == 0) { return -1 }
+    while (parser_text(parser) == "and")
+    {
+        parser_advance(parser)
+        let right = parse_comparison(parser)
+        if (parser.ok == 0) { return -1 }
+        left = ast_expr_binop(parser.expr_store, "and", left, right)
+    }
+    return left
+}
+
+pub fn parse_comparison(parser: &Parser): i32
+{
+    let left = parse_additive(parser)
+    if (parser.ok == 0) { return -1 }
+    if (parser_text(parser) == "==" or parser_text(parser) == "!=" or parser_text(parser) == "<" or parser_text(parser) == "<=" or parser_text(parser) == ">" or parser_text(parser) == ">=")
+    {
+        let op = parser_text(parser)
+        parser_advance(parser)
+        let right = parse_additive(parser)
+        if (parser.ok == 0) { return -1 }
+        return ast_expr_binop(parser.expr_store, op, left, right)
+    }
+    return left
+}
+
+pub fn parse_additive(parser: &Parser): i32
+{
+    let mut left = parse_multiplicative(parser)
+    if (parser.ok == 0) { return -1 }
+    while (parser_text(parser) == "+" or parser_text(parser) == "-")
+    {
+        let op = parser_text(parser)
+        parser_advance(parser)
+        let right = parse_multiplicative(parser)
+        if (parser.ok == 0) { return -1 }
+        left = ast_expr_binop(parser.expr_store, op, left, right)
+    }
+    return left
+}
+
+pub fn parse_multiplicative(parser: &Parser): i32
+{
+    let mut left = parse_unary(parser)
+    if (parser.ok == 0) { return -1 }
+    while (parser_text(parser) == "*" or parser_text(parser) == "/" or parser_text(parser) == "%")
+    {
+        let op = parser_text(parser)
+        parser_advance(parser)
+        let right = parse_unary(parser)
+        if (parser.ok == 0) { return -1 }
+        left = ast_expr_binop(parser.expr_store, op, left, right)
+    }
+    return left
+}
+
+pub fn parse_unary(parser: &Parser): i32
+{
+    let result = match parser_text(parser) {
+        "-" -> {
+            parser_advance(parser)
+            let operand = parse_unary(parser)
+            if (parser.ok == 0) { return -1 }
+            ast_expr_unaryop(parser.expr_store, "-", operand)
+        }
+        "!" -> {
+            parser_advance(parser)
+            let operand = parse_unary(parser)
+            if (parser.ok == 0) { return -1 }
+            ast_expr_unaryop(parser.expr_store, "!", operand)
+        }
+        _ -> parse_primary(parser)
+    }
+    return result
+}
+
+pub fn parse_primary(parser: &Parser): i32
+{
+    let kind = parser_kind(parser)
+    if (kind == tk_number())
+    {
+        let val = parser_int(parser)
+        parser_advance(parser)
+        return ast_expr_int(parser.expr_store, val)
+    }
+    if (kind == tk_bool())
+    {
+        let val = parser_int(parser)
+        parser_advance(parser)
+        return ast_expr_bool(parser.expr_store, val)
+    }
+    if (kind == tk_string())
+    {
+        let text = parser_text(parser)
+        parser_advance(parser)
+        return ast_expr_string(parser.expr_store, text)
+    }
+    if (kind == tk_ident())
+    {
+        let name = parser_text(parser)
+        parser_advance(parser)
+        if (parser_text(parser) == "(")
+        {
+            parser_advance(parser)
+            let mut args: [i32] = []
+            if (parser_text(parser) != ")")
+            {
+                let arg = parse_expression(parser)
+                if (parser.ok == 0) { return -1 }
+                args.push(arg)
+                while (parser_text(parser) == ",")
+                {
+                    parser_advance(parser)
+                    let arg2 = parse_expression(parser)
+                    if (parser.ok == 0) { return -1 }
+                    args.push(arg2)
+                }
+            }
+            parser_expect_text(parser, ")")
+            return ast_expr_call(parser.expr_store, name, args)
+        }
+        return ast_expr_identifier(parser.expr_store, name)
+    }
+    if (parser_text(parser) == "nil")
+    {
+        parser_advance(parser)
+        return ast_expr_int(parser.expr_store, 0)
+    }
+    if (parser_text(parser) == "(")
+    {
+        parser_advance(parser)
+        let expr = parse_expression(parser)
+        if (parser.ok == 0) { return -1 }
+        parser_expect_text(parser, ")")
+        return expr
+    }
+    parser_fail(parser, "unexpected token in expression: '" + parser_text(parser) + "'")
+    return -1
+}
+
+pub fn parse_statement_ident(parser: &Parser): i32
+{
+    if (parser_kind(parser) != tk_ident())
+    {
+        parser_fail(parser, "unexpected statement: '" + parser_text(parser) + "'")
+        return -1
+    }
+    let name = parser_text(parser)
+    parser_advance(parser)
+    let op = parser_text(parser)
+    if (op == "=")
+    {
+        parser_advance(parser)
+        let expr_idx = parse_expression(parser)
+        if (parser.ok == 0) { return -1 }
+        parser_accept_text(parser, ";")
+        return ast_stmt_assign(parser.store, name, expr_idx)
+    }
+    if (op == "+=")
+    {
+        parser_advance(parser)
+        let rhs_idx = parse_expression(parser)
+        if (parser.ok == 0) { return -1 }
+        parser_accept_text(parser, ";")
+        let ident_idx = ast_expr_identifier(parser.expr_store, name)
+        let binop_idx = ast_expr_binop(parser.expr_store, "+", ident_idx, rhs_idx)
+        return ast_stmt_assign(parser.store, name, binop_idx)
+    }
+    if (op == "-=")
+    {
+        parser_advance(parser)
+        let rhs_idx = parse_expression(parser)
+        if (parser.ok == 0) { return -1 }
+        parser_accept_text(parser, ";")
+        let ident_idx = ast_expr_identifier(parser.expr_store, name)
+        let binop_idx = ast_expr_binop(parser.expr_store, "-", ident_idx, rhs_idx)
+        return ast_stmt_assign(parser.store, name, binop_idx)
+    }
+    if (op == "(")
+    {
+        parser_advance(parser)
+        let mut args: [i32] = []
+        if (parser_text(parser) != ")")
+        {
+            let arg = parse_expression(parser)
+            if (parser.ok == 0) { return -1 }
+            args.push(arg)
+            while (parser_text(parser) == ",")
+            {
+                parser_advance(parser)
+                let arg2 = parse_expression(parser)
+                if (parser.ok == 0) { return -1 }
+                args.push(arg2)
+            }
+        }
+        parser_expect_text(parser, ")")
+        if (parser.ok == 0) { return -1 }
+        parser_accept_text(parser, ";")
+        let call_idx = ast_expr_call(parser.expr_store, name, args)
+        return ast_stmt_expr(parser.store, call_idx)
+    }
+    parser_fail(parser, "unexpected token after identifier: '" + op + "'")
+    return -1
+}
+
+pub fn parse_statement(parser: &Parser): i32
+{
+    let result = match parser_text(parser) {
+        "let" -> {
+            parser_advance(parser)
+            if (parser_text(parser) == "mut") { parser_advance(parser) }
+            let name = parser_text(parser)
+            if (parser_expect_kind(parser, tk_ident()) == 0) { return -1 }
+            parser_expect_text(parser, "=")
+            if (parser.ok == 0) { return -1 }
+            let expr_idx = parse_expression(parser)
+            if (parser.ok == 0) { return -1 }
+            parser_accept_text(parser, ";")
+            ast_stmt_let(parser.store, name, expr_idx)
+        }
+        "return" -> {
+            parser_advance(parser)
+            if (parser_text(parser) == ";" or parser_text(parser) == "}" or parser_at_end(parser) == 1)
+            {
+                parser_accept_text(parser, ";")
+                ast_stmt_return(parser.store, parser.expr_store, 0)
+            }
+            else
+            {
+                let expr_idx = parse_expression(parser)
+                if (parser.ok == 0) { return -1 }
+                parser_accept_text(parser, ";")
+                ast_stmt_return_expr(parser.store, expr_idx)
+            }
+        }
+        "print" -> {
+            parser_advance(parser)
+            parser_expect_text(parser, "(")
+            if (parser.ok == 0) { return -1 }
+            let expr_idx = parse_expression(parser)
+            if (parser.ok == 0) { return -1 }
+            parser_expect_text(parser, ")")
+            if (parser.ok == 0) { return -1 }
+            parser_accept_text(parser, ";")
+            ast_stmt_print(parser.store, expr_idx)
+        }
+        "break" | "continue" -> {
+            parser_advance(parser)
+            parser_accept_text(parser, ";")
+            ast_stmt_return(parser.store, parser.expr_store, 0)
+        }
+        _ -> parse_statement_ident(parser)
+    }
+    return result
+}
+
+pub fn parse_program(src: string): AstProgram
+{
+    let mut parser = parser_new(src)
+    if (parser_at_end(&parser) == 1) { return ast_program_err("empty source") }
+    if (parser_text(&parser) == "pub") { parser_advance(&parser) }
+    if (parser_expect_text(&parser, "fn") == 0) { return ast_program_err(parser.error) }
+    let name = parser_text(&parser)
+    if (parser_expect_kind(&parser, tk_ident()) == 0) { return ast_program_err(parser.error) }
+    if (parser_expect_text(&parser, "(") == 0) { return ast_program_err(parser.error) }
+    if (parser_text(&parser) != ")")
+    {
+        parser_expect_kind(&parser, tk_ident())
+        if (parser.ok == 0) { return ast_program_err(parser.error) }
+        parser_expect_text(&parser, ":")
+        if (parser.ok == 0) { return ast_program_err(parser.error) }
+        parser_advance(&parser)
+        while (parser_text(&parser) == ",")
+        {
+            parser_advance(&parser)
+            parser_expect_kind(&parser, tk_ident())
+            if (parser.ok == 0) { return ast_program_err(parser.error) }
+            parser_expect_text(&parser, ":")
+            if (parser.ok == 0) { return ast_program_err(parser.error) }
+            parser_advance(&parser)
+        }
+    }
+    if (parser_expect_text(&parser, ")") == 0) { return ast_program_err(parser.error) }
+    let mut ret_ty = "void"
+    if (parser_text(&parser) == ":")
+    {
+        parser_advance(&parser)
+        ret_ty = parser_text(&parser)
+        parser_advance(&parser)
+    }
+    if (parser_expect_text(&parser, "{") == 0) { return ast_program_err(parser.error) }
+    let block_start = stmt_store_len(parser.store)
+    while (parser_text(&parser) != "}" and parser_at_end(&parser) == 0)
+    {
+        let stmt_idx = parse_statement(&parser)
+        if (parser.ok == 0) { return ast_program_err(parser.error) }
+    }
+    if (parser_expect_text(&parser, "}") == 0) { return ast_program_err(parser.error) }
+    let block_count = stmt_store_len(parser.store) - block_start
+    let mut body_idx = -1
+    if (block_count == 1)
+    {
+        body_idx = block_start
+    }
+    elif (block_count > 1)
+    {
+        body_idx = ast_stmt_block(parser.store, block_start, block_count)
+    }
+    else
+    {
+        body_idx = ast_stmt_return(parser.store, parser.expr_store, 0)
+    }
+    return ast_program_ok(ast_function(name, ret_ty, body_idx), parser.expr_store, parser.store)
+}
